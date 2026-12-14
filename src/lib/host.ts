@@ -4,6 +4,7 @@ import {
   dashboard,
   type ICategory,
   type IData,
+  type IDataCondition,
   type IDataRange,
   type IDashboardTheme,
 } from '@lark-base-open/js-sdk';
@@ -16,9 +17,10 @@ import type {
   LocalTable,
   PluginConfig,
   PluginState,
+  RollupKey,
   TableMeta,
 } from './types';
-import { buildCondition, parseCustomConfig, serializeConfig } from './config';
+import { buildCondition, buildDefaultConfig, createRow, parseCustomConfig, serializeConfig } from './config';
 import { mockHost, LIGHT_THEME } from './mock';
 
 /** 文本段、选项、人员等结构化单元格统一取可读文本 */
@@ -113,8 +115,18 @@ class SdkHost implements HostApi {
     return Promise.all(tables.map(async table => ({ id: table.id, name: await table.getName() })));
   }
 
-  async getCategories(tableId: string): Promise<ICategory[]> {
-    return dashboard.getCategories(tableId);
+  async getFieldList(tableId: string, viewId?: string): Promise<ICategory[]> {
+    const table = await bitable.base.getTable(tableId);
+    /*
+     * 飞书发布规范：拉字段列表要用 View 模块，保证返回顺序和视图里看到的一致。
+     * Table 模块的 getFieldMetaList 顺序不稳定，配置面板的下拉会跟着乱跳。
+     * 指定视图不存在（比如视图被删了）就退回第一个视图，总比空列表好。
+     */
+    const views = await table.getViewList();
+    const view = (viewId ? views.find(item => item.id === viewId) : undefined) ?? views[0];
+    if (!view) return [];
+    const metas = await view.getFieldMetaList();
+    return metas.map(meta => ({ fieldId: meta.id, fieldName: meta.name, fieldType: meta.type }));
   }
 
   async getTableDataRange(tableId: string): Promise<IDataRange[]> {
@@ -124,8 +136,83 @@ class SdkHost implements HostApi {
   }
 
   async getConfig(): Promise<PluginConfig | null> {
-    const config = await dashboard.getConfig();
-    return parseCustomConfig(config.customConfig);
+    const raw = await dashboard.getConfig();
+    const parsed = parseCustomConfig(raw.customConfig);
+    const condition = raw.dataConditions?.[0];
+
+    // 正常情况：customConfig 在、表也没换，直接用
+    if (parsed && (!condition?.tableId || condition.tableId === parsed.tableId)) return parsed;
+
+    /*
+     * 副本场景：仪表盘或多维表格被复制后，宿主会按自己的记录重写 dataConditions
+     * 里的表 id / 字段 id，而 customConfig 是我们自己存的，里面还是旧 id。
+     * 这时只信 dataConditions —— 它是宿主亲手写的，字段 id 一定对新表有效。
+     */
+    if (!condition?.tableId) return parsed;
+    try {
+      return await this.recoverConfig(condition, parsed);
+    } catch {
+      // 复原失败就退回原配置，至少不比现在更糟
+      return parsed;
+    }
+  }
+
+  /**
+   * 用 dataConditions 重建配置。series / groups 里的字段 id 是宿主写的，对新表有效，
+   * 纯展示类的设置（标题、小数位、单位、配色、进度条区间）从旧配置里搬过来。
+   */
+  private async recoverConfig(
+    condition: IDataCondition,
+    previous: PluginConfig | null,
+  ): Promise<PluginConfig | null> {
+    const viewId =
+      condition.dataRange && 'viewId' in condition.dataRange ? condition.dataRange.viewId : '';
+    const fields = await this.getFieldList(condition.tableId, viewId);
+    if (!fields.length) return previous;
+
+    const exists = (fieldId: string) => fields.some(field => field.fieldId === fieldId);
+
+    // 先要一份一定能出数的默认配置做底
+    const base = buildDefaultConfig(condition.tableId, fields);
+    base.viewId = viewId;
+
+    const series = Array.isArray(condition.series) ? condition.series.filter(item => exists(item.fieldId)) : [];
+    if (series.length) {
+      base.rows = series.map(item => createRow(item.fieldId));
+      // 聚合方式是全局的，取第一个指标的就行
+      base.rollup = (series[0].rollup as RollupKey) ?? base.rollup;
+    }
+
+    const groups = (condition.groups ?? []).map(group => group.fieldId).filter(exists);
+    // 没分组就留着默认的行维度，别把表格搞成空的
+    if (groups.length) {
+      base.groupFieldId = groups[0];
+      base.displayFieldIds = groups.slice(1, 3);
+    }
+
+    if (!previous) return base;
+
+    // 只搬和字段 id 无关的设置
+    return {
+      ...base,
+      layout: groups.length ? 'horizontal' : previous.layout,
+      title: previous.title,
+      decimals: previous.decimals,
+      ratioDecimals: previous.ratioDecimals,
+      unit: previous.unit,
+      showBar: previous.showBar,
+      showTotal: previous.showTotal,
+      sortByRatio: previous.sortByRatio,
+      sortOrder: previous.sortOrder,
+      negativeRed: previous.negativeRed,
+      accent: previous.accent,
+      ratioBar: previous.ratioBar,
+      distribution: { ...previous.distribution, rowId: '' },
+      columnWidths: {},
+      baseRowId: '',
+      sortRowId: '',
+      filterFieldIds: [],
+    };
   }
 
   async saveConfig(config: PluginConfig): Promise<boolean> {
@@ -165,11 +252,11 @@ class SdkHost implements HostApi {
    */
   async loadLocalTable(tableId: string, viewId: string): Promise<LocalTable> {
     const table = await bitable.base.getTable(tableId);
-    const metas = await table.getFieldMetaList();
-    const fields: LocalField[] = metas.map(meta => ({
-      fieldId: meta.id,
-      fieldName: meta.name,
-      fieldType: meta.type,
+    // 字段顺序沿用 View 模块的口径，和配置面板里的下拉保持一致
+    const fields: LocalField[] = (await this.getFieldList(tableId, viewId)).map(meta => ({
+      fieldId: meta.fieldId,
+      fieldName: meta.fieldName,
+      fieldType: meta.fieldType,
     }));
 
     const records: LocalRecord[] = [];
