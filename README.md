@@ -117,6 +117,21 @@ server {
 
 **发布到插件市场**：在[飞书开放平台](https://open.feishu.cn/app)创建企业自建应用 → 添加「多维表格插件」能力 → 配置服务地址 → 提交审核。
 
+## 换电脑继续开发
+
+项目里没有任何本地密钥或环境变量，源码 + `package-lock.json` 就够了。
+
+1. 拷走整个项目目录（或根目录的 `sku-dashboard-src.tar.gz`），**不要带 `node_modules` 和 `dist`**
+2. 新机器装 Node 20 以上（当前用的是 22.23.4）
+3. `npm install` → `npm run dev`
+
+需要在新区器上重新做一次的：
+
+- **飞书连接器授权**：`lark-cli` / WorkBuddy 的飞书连接是跟着账号走的，新机器要重新授权一次，否则我读不了你的 Base
+- **部署凭据**：服务器 SSH、证书路径这些不在仓库里，要自己配
+
+`node_modules` 不要直接拷，里面可能有平台相关的二进制（esbuild、rollup）。仓库已经 `git init` 并提交过一次，想双机同步就推一个私有远端（CNB / Gitee / GitHub 都行），之后两边 `git pull` / `git push` 即可。
+
 ## 代码结构
 
 ```
