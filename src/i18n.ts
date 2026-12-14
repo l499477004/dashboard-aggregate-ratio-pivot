@@ -47,6 +47,12 @@ export async function detectLang(): Promise<Lang> {
 }
 
 export function initI18n(lang: Lang): void {
+  /*
+   * <html lang> 同时管两件事：无障碍朗读的语言，以及 CSS 里按语言切字体栈
+   * （日文那套字体在 styles.css 里挂的是 html[lang='ja']）。
+   */
+  document.documentElement.lang = lang === 'jp' ? 'ja' : lang === 'zh' ? 'zh-CN' : 'en';
+
   i18n.use(initReactI18next).init({
     resources: {
       zh: { translation: zh },

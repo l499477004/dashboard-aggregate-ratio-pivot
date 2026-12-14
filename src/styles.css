@@ -9,11 +9,26 @@ body,
   margin: 0;
 }
 
+/*
+ * 字体按飞书开放设计规范给的栈来写：系统 UI 字体优先，再补一套跨平台兜底，
+ * 最后挂上 emoji 字体，避免数字和 emoji 在不同系统里跳字体。
+ */
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
-    'Segoe UI', sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Tahoma, 'PingFang SC',
+    'Microsoft YaHei', Arial, 'Hiragino Sans GB', sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
+    'Segoe UI Symbol', 'Noto Color Emoji';
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 日文环境换成日文字体栈 —— 中日共用的汉字在中文字体下是简体字形，
+ * 日文用户看着别扭。lang 由 i18n.ts 初始化时写到 <html> 上。
+ */
+html[lang='ja'] body {
+  font-family: 'Hiragino Kaku Gothic Pro', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', 'Yu Gothic',
+    'YuGothic', 'Meiryo', 'Noto Sans JP', 'MS PGothic', Arial, sans-serif, 'Apple Color Emoji',
+    'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';
 }
 
 .fullscreen-transparent,
