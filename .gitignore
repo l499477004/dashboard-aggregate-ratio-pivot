@@ -12,3 +12,6 @@ rootCA.pem
 
 # 本地开发证书（含私钥），绝不能进仓库
 .local-https/
+
+# Node 16 自测用便携环境，不入库
+.node16/
