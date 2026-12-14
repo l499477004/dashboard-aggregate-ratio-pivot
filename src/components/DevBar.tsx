@@ -7,22 +7,15 @@ const STATES: { key: 'Config' | 'View' | 'FullScreen'; label: string }[] = [
   { key: 'FullScreen', label: '全屏' },
 ];
 
-/** 仅本地预览时出现，用来模拟宿主状态和切片器 */
+/**
+ * 仅本地预览时出现，用来模拟宿主状态。
+ * 切片器已不再模拟 —— 真实宿主不会把切片器传给插件，筛选统一走配置面板。
+ */
 export function DevBar() {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState(mockControls.state);
-  const [slicer, setSlicer] = useState(mockControls.slicer);
 
-  useEffect(
-    () =>
-      mockControls.subscribe(() => {
-        setState(mockControls.state);
-        setSlicer(mockControls.slicer);
-      }),
-    [],
-  );
-
-  const activeCount = Object.values(slicer).reduce((sum, list) => sum + list.length, 0);
+  useEffect(() => mockControls.subscribe(() => setState(mockControls.state)), []);
 
   return (
     <div className="devbar">
@@ -41,35 +34,12 @@ export function DevBar() {
               </button>
             ))}
           </div>
-
-          {mockControls.slicers.map(def => (
-            <div className="devbar-group" key={def.fieldId}>
-              <em>切片 · {def.label}</em>
-              {def.options.map(option => (
-                <button
-                  key={option}
-                  type="button"
-                  className={(slicer[def.fieldId] ?? []).includes(option) ? 'on' : ''}
-                  onClick={() => mockControls.toggleSlicer(def.fieldId, option)}
-                >
-                  {option}
-                </button>
-              ))}
-            </div>
-          ))}
-
-          <div className="devbar-group">
-            <button type="button" onClick={() => mockControls.resetSlicer()}>
-              清空切片
-            </button>
-          </div>
         </div>
       )}
 
       <button type="button" className="devbar-toggle" onClick={() => setOpen(!open)}>
         <span className="devbar-dot" />
         本地预览
-        {activeCount > 0 && <b className="devbar-badge">{activeCount}</b>}
         <span className="devbar-arrow">{open ? '▾' : '▴'}</span>
       </button>
     </div>

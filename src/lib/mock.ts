@@ -1,5 +1,15 @@
 import { FieldType, SourceType, type ICategory, type IData, type IDataRange } from '@lark-base-open/js-sdk';
-import type { HostApi, HostTheme, PluginConfig, PluginState, RollupKey, TableMeta } from './types';
+import type {
+  HostApi,
+  HostTheme,
+  LocalField,
+  LocalRecord,
+  LocalTable,
+  PluginConfig,
+  PluginState,
+  RollupKey,
+  TableMeta,
+} from './types';
 import { buildDefaultConfig, parseCustomConfig } from './config';
 import { collectMetrics } from './table';
 
@@ -452,6 +462,39 @@ class MockHost implements HostApi {
   async getData(): Promise<IData> {
     const config = this.currentConfig();
     return config ? aggregate(config, mockControls.slicer) : [];
+  }
+
+  /** 本地预览也走「自己读记录」这条路，保证和真实宿主同一套聚合逻辑 */
+  async loadLocalTable(_tableId: string, _viewId: string): Promise<LocalTable> {
+    const fields: LocalField[] = FIELDS.map(field => ({
+      fieldId: field.fieldId,
+      fieldName: field.fieldName,
+      fieldType: field.fieldType,
+    }));
+
+    const records: LocalRecord[] = RECORDS.map((record, index) => ({
+      id: `rec_${index}`,
+      values: {
+        fld_skuid: record.fld_skuid,
+        fld_cat1: record.fld_cat1,
+        fld_cat2: record.fld_cat2,
+        fld_cat3: record.fld_cat3,
+        fld_shop: record.fld_shop,
+        fld_date: Date.parse(`${record.fld_date}T00:00:00+08:00`),
+        fld_gmv: record.fld_gmv,
+        fld_order: record.fld_order,
+        fld_cost: record.fld_cost,
+        fld_gross: record.fld_gross,
+        fld_ship: record.fld_ship,
+        fld_storage: record.fld_storage,
+        fld_loss: record.fld_loss,
+        fld_ad: record.fld_ad,
+        fld_bill: record.fld_bill,
+        fld_tax: record.fld_tax,
+      },
+    }));
+
+    return { fields, records };
   }
 
   async setRendered(): Promise<boolean> {

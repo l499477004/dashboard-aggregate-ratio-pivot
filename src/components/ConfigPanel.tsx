@@ -1,5 +1,8 @@
+import { useRef, useState } from 'react';
 import type { ICategory, IDataRange } from '@lark-base-open/js-sdk';
 import { ACCENT_PRESETS, ROLLUP_LABEL, createRow, isGroupableField, isNumericField } from '../lib/config';
+import { isFilterableType } from '../lib/local';
+import { RATIO_BAND_COLORS } from '../lib/table';
 import type { PluginConfig, RollupKey, RowConfig, TableMeta } from '../lib/types';
 
 interface Props {
@@ -14,6 +17,185 @@ interface Props {
   onSave: () => void;
 }
 
+/**
+ * 区间边界输入。要保留用户正在敲的文本（比如刚敲的逗号），
+ * 否则 "0,5," 会被 parse 成 [0,5] 再把输入框覆盖回去，逗号永远敲不进去。
+ * 只有值被外部改掉（换表、重置）时才同步文本。
+ */
+function BoundsInput({
+  value,
+  placeholder,
+  onChange,
+}: {
+  value: number[];
+  placeholder: string;
+  onChange: (bounds: number[]) => void;
+}) {
+  const [text, setText] = useState(() => value.join(', '));
+  const emitted = useRef(value.join(', '));
+
+  const joined = value.join(', ');
+  if (joined !== emitted.current) {
+    emitted.current = joined;
+    setText(joined);
+  }
+
+  const commit = (next: string) => {
+    setText(next);
+    const bounds = next
+      .split(/[,，\s]+/)
+      .map(part => Number(part))
+      .filter(num => Number.isFinite(num))
+      .sort((a, b) => a - b);
+    if (!bounds.length) return;
+    emitted.current = bounds.join(', ');
+    onChange(bounds);
+  };
+
+  return (
+    <input
+      className="control"
+      value={text}
+      placeholder={placeholder}
+      onChange={event => commit(event.target.value)}
+    />
+  );
+}
+
+/** 区间边界要保留用户正在输入的文本（比如刚敲的逗号），所以单独管一份本地状态 */
+function DistributionSection({
+  config,
+  options,
+  onPatch,
+}: {
+  config: PluginConfig;
+  options: { id: string; label: string }[];
+  onPatch: (patch: Partial<PluginConfig>) => void;
+}) {
+  const patch = (next: Partial<PluginConfig['distribution']>) =>
+    onPatch({ distribution: { ...config.distribution, ...next } });
+
+  return (
+    <section className="field-group">
+      <label className="field-label">分布统计</label>
+
+      <label className="switch">
+        <input
+          type="checkbox"
+          checked={config.distribution.enabled}
+          onChange={event => patch({ enabled: event.target.checked })}
+        />
+        <span>表格下方显示占比分布</span>
+      </label>
+
+      {config.distribution.enabled && (
+        <>
+          <select
+            className="control"
+            value={config.distribution.rowId}
+            onChange={event => patch({ rowId: event.target.value })}
+          >
+            {options.map(option => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+
+          <BoundsInput
+            value={config.distribution.bounds}
+            placeholder="0, 5, 10, 20"
+            onChange={bounds => patch({ bounds })}
+          />
+
+          <p className="field-tip">
+            按所选指标的占比分区间，统计每段有多少行。边界单位 %，逗号分隔：0, 5, 10, 20 会切成
+            &lt;0、0~5、5~10、10~20、≥20 五段。
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
+/** 占比列进度条：条长按占比画，颜色按区间分 */
+function RatioBarSection({
+  config,
+  onPatch,
+}: {
+  config: PluginConfig;
+  onPatch: (patch: Partial<PluginConfig>) => void;
+}) {
+  const patch = (next: Partial<PluginConfig['ratioBar']>) =>
+    onPatch({ ratioBar: { ...config.ratioBar, ...next } });
+
+  const bounds = config.ratioBar.bounds;
+  const bands = bounds.length + 1;
+
+  return (
+    <section className="field-group">
+      <label className="field-label">
+        占比进度条
+        <span className="field-count">{config.ratioBar.enabled ? '开' : '关'}</span>
+      </label>
+
+      <label className="switch">
+        <input
+          type="checkbox"
+          checked={config.ratioBar.enabled}
+          onChange={event => patch({ enabled: event.target.checked })}
+        />
+        <span>在占比列显示进度条</span>
+      </label>
+
+      {config.ratioBar.enabled && (
+        <>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={config.ratioBar.colored}
+              onChange={event => patch({ colored: event.target.checked })}
+            />
+            <span>按数值区间区分颜色</span>
+          </label>
+
+          {config.ratioBar.colored && (
+            <>
+              <BoundsInput value={bounds} placeholder="0, 10, 20, 30" onChange={next => patch({ bounds: next })} />
+
+              <div className="band-legend">
+                {Array.from({ length: bands }, (_, index) => (
+                  <span className="band-item" key={index}>
+                    <i style={{ background: RATIO_BAND_COLORS[Math.min(index, RATIO_BAND_COLORS.length - 1)] }} />
+                    {bandLabel(index, bounds)}
+                  </span>
+                ))}
+              </div>
+
+              <p className="field-tip">
+                分界点单位 %，逗号分隔，有 N 个分界点就分 N+1 段。负值固定落在第一段（红）。
+              </p>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** 第 index 段的区间文案，和 ratioBandIndex 的口径保持一致 */
+function bandLabel(index: number, bounds: number[]): string {
+  if (!bounds.length) return '全部';
+  if (index === 0) return `< ${trim(bounds[0])}%`;
+  if (index >= bounds.length) return `≥ ${trim(bounds[bounds.length - 1])}%`;
+  return `${trim(bounds[index - 1])}% ~ ${trim(bounds[index])}%`;
+}
+
+function trim(value: number): string {
+  return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+}
+
+
 export function ConfigPanel({
   config,
   tables,
@@ -24,8 +206,7 @@ export function ConfigPanel({
   onPatch,
   onTableChange,
   onSave,
-}: Props) {
-  if (!config) {
+}: Props) {  if (!config) {
     return (
       <aside className="panel">
         <div className="panel-empty">数据源还没加载完成</div>
@@ -82,6 +263,20 @@ export function ConfigPanel({
     onPatch({ rows: [...config.rows, row] });
   };
 
+  /* ---------- 筛选维度 ---------- */
+
+  const filterCandidates = categories.filter(
+    field => field.fieldId !== config.groupFieldId && isFilterableType(field.fieldType),
+  );
+
+  const toggleFilterField = (fieldId: string) => {
+    const current = config.filterFieldIds;
+    const next = current.includes(fieldId)
+      ? current.filter(id => id !== fieldId)
+      : [...current, fieldId].slice(0, 6);
+    onPatch({ filterFieldIds: next });
+  };
+
   return (
     <aside className="panel">
       <header className="panel-head">
@@ -122,6 +317,33 @@ export function ConfigPanel({
               );
             })}
           </select>
+        </section>
+
+        <section className="field-group">
+          <label className="field-label">
+            筛选维度
+            <span className="field-count">{config.filterFieldIds.length || '自动'}</span>
+          </label>
+          <div className="chips">
+            {filterCandidates.map(field => {
+              const index = config.filterFieldIds.indexOf(field.fieldId);
+              return (
+                <button
+                  key={field.fieldId}
+                  type="button"
+                  className={`chip ${index >= 0 ? 'chip-on' : ''}`}
+                  onClick={() => toggleFilterField(field.fieldId)}
+                >
+                  {index >= 0 && <span className="chip-order">{index + 1}</span>}
+                  {field.fieldName}
+                </button>
+              );
+            })}
+          </div>
+          <p className="field-tip">
+            勾选的字段会出现在组件顶部筛选栏，顺序即勾选顺序（最多 6 个）。不勾则自动取店铺、类目这类字段。
+            日期筛选固定用表里第一个日期字段。
+          </p>
         </section>
 
         <section className="field-group">
@@ -195,6 +417,25 @@ export function ConfigPanel({
             </div>
             <p className="field-tip">
               类目、店铺这类描述字段，只显示不参与计算。仪表盘分组维度上限 2 个，建议只加 1 个。
+            </p>
+          </section>
+        )}
+
+        {config.layout === 'horizontal' && (
+          <section className="field-group">
+            <label className="field-label">
+              列宽
+              <span className="field-count">
+                {Object.keys(config.columnWidths).length ? `${Object.keys(config.columnWidths).length} 列已调` : '自动'}
+              </span>
+            </label>
+            {Object.keys(config.columnWidths).length > 0 && (
+              <button type="button" className="ghost-btn" onClick={() => onPatch({ columnWidths: {} })}>
+                恢复自动列宽
+              </button>
+            )}
+            <p className="field-tip">
+              在表头的分隔线上左右拖动可以调列宽，双击把手恢复该列默认宽度。拖动结果会跟着配置一起保存。
             </p>
           </section>
         )}
@@ -327,6 +568,72 @@ export function ConfigPanel({
           <p className="field-tip">选「实际金额」时，毛利额行的占比就是毛利率。</p>
         </section>
 
+        <section className="field-group">
+          <label className="field-label">
+            排序
+            <span className="field-count">
+              {config.sortByRatio ? (config.sortOrder === 'asc' ? '升序' : '降序') : '关闭'}
+            </span>
+          </label>
+
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={config.sortByRatio}
+              onChange={event => onPatch({ sortByRatio: event.target.checked })}
+            />
+            <span>按占比排序</span>
+          </label>
+
+          {config.sortByRatio && (
+            <>
+              <select
+                className="control"
+                value={config.sortRowId}
+                onChange={event => onPatch({ sortRowId: event.target.value })}
+              >
+                <option value="">跟随占比基准</option>
+                {config.rows.map(row => (
+                  <option key={row.id} value={row.id}>
+                    {rowLabel(row)}
+                  </option>
+                ))}
+              </select>
+
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={config.sortOrder === 'desc' ? 'active' : ''}
+                  onClick={() => onPatch({ sortOrder: 'desc' })}
+                >
+                  降序 大→小
+                </button>
+                <button
+                  type="button"
+                  className={config.sortOrder === 'asc' ? 'active' : ''}
+                  onClick={() => onPatch({ sortOrder: 'asc' })}
+                >
+                  升序 小→大
+                </button>
+              </div>
+            </>
+          )}
+
+          <p className="field-tip">
+            按所选指标的占比排序，默认降序。展示时点表头的「占比」可以临时切换升降序，只影响当前会话，不写回配置。
+          </p>
+        </section>
+
+        <RatioBarSection config={config} onPatch={onPatch} />
+
+        {config.layout === 'horizontal' && (
+          <DistributionSection
+            config={config}
+            options={config.rows.map(row => ({ id: row.id, label: rowLabel(row) }))}
+            onPatch={onPatch}
+          />
+        )}
+
         <hr className="panel-divider" />
 
         <section className="field-group">
@@ -397,14 +704,6 @@ export function ConfigPanel({
               onChange={event => onPatch({ showTotal: event.target.checked })}
             />
             <span>合计行</span>
-          </label>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={config.sortByRatio}
-              onChange={event => onPatch({ sortByRatio: event.target.checked })}
-            />
-            <span>{config.layout === 'horizontal' ? '按基准值降序' : '按占比降序'}</span>
           </label>
           <label className="switch">
             <input

@@ -7,9 +7,50 @@ import {
   type IDataRange,
   type IDashboardTheme,
 } from '@lark-base-open/js-sdk';
-import type { HostApi, HostTheme, PluginConfig, PluginState, TableMeta } from './types';
+import type {
+  CellValue,
+  HostApi,
+  HostTheme,
+  LocalField,
+  LocalRecord,
+  LocalTable,
+  PluginConfig,
+  PluginState,
+  TableMeta,
+} from './types';
 import { buildCondition, parseCustomConfig, serializeConfig } from './config';
 import { mockHost, LIGHT_THEME } from './mock';
+
+/** 文本段、选项、人员等结构化单元格统一取可读文本 */
+function segmentText(item: unknown): string {
+  if (item === null || item === undefined) return '';
+  if (typeof item === 'string') return item;
+  if (typeof item === 'number') return String(item);
+  if (typeof item === 'boolean') return item ? '是' : '否';
+  if (typeof item === 'object') {
+    const record = item as Record<string, unknown>;
+    if (typeof record.text === 'string') return record.text;
+    if (typeof record.name === 'string') return record.name;
+  }
+  return '';
+}
+
+/**
+ * 把 SDK 的单元格值归一化成 number | string | null：
+ * 数值/日期保持 number（日期是毫秒时间戳），文本/选项/人员/公式转成字符串。
+ */
+function cellToValue(cell: unknown): CellValue {
+  if (cell === null || cell === undefined) return null;
+  if (typeof cell === 'number') return Number.isFinite(cell) ? cell : null;
+  if (typeof cell === 'string') return cell;
+  if (typeof cell === 'boolean') return cell ? '是' : '否';
+  if (Array.isArray(cell)) {
+    const parts = cell.map(segmentText).filter(part => part !== '');
+    return parts.length ? parts.join(',') : null;
+  }
+  const text = segmentText(cell);
+  return text || null;
+}
 
 const STATE_MAP: Record<string, PluginState> = {
   [DashboardState.Create]: 'Create',
@@ -116,6 +157,45 @@ class SdkHost implements HostApi {
 
   async getData(): Promise<IData> {
     return dashboard.getData();
+  }
+
+  /**
+   * 自己读记录：仪表盘切片器不会传给插件，只能自己筛。
+   * 分页拉全量（单页上限 200），按 viewId 拉能顺带继承视图自带的筛选。
+   */
+  async loadLocalTable(tableId: string, viewId: string): Promise<LocalTable> {
+    const table = await bitable.base.getTable(tableId);
+    const metas = await table.getFieldMetaList();
+    const fields: LocalField[] = metas.map(meta => ({
+      fieldId: meta.id,
+      fieldName: meta.name,
+      fieldType: meta.type,
+    }));
+
+    const records: LocalRecord[] = [];
+    let pageToken: string | undefined;
+
+    // 上限 500 页 = 10 万行，正常 SKU 明细远远用不到，纯粹防死循环
+    for (let page = 0; page < 500; page += 1) {
+      const result = await table.getRecords({
+        pageSize: 200,
+        pageToken,
+        ...(viewId ? { viewId } : {}),
+      });
+
+      result.records.forEach(record => {
+        const values: Record<string, CellValue> = {};
+        fields.forEach(field => {
+          values[field.fieldId] = cellToValue(record.fields[field.fieldId]);
+        });
+        records.push({ id: record.recordId, values });
+      });
+
+      if (!result.hasMore || !result.pageToken) break;
+      pageToken = result.pageToken;
+    }
+
+    return { fields, records };
   }
 
   async setRendered(): Promise<boolean> {

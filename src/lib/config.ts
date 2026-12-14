@@ -9,7 +9,7 @@ import {
   type IDataCondition,
   type IDataRange,
 } from '@lark-base-open/js-sdk';
-import type { PluginConfig, RollupKey, RowConfig } from './types';
+import type { DistributionConfig, PluginConfig, RatioBarConfig, RollupKey, RowConfig } from './types';
 import { collectMetrics } from './table';
 
 export const ACCENT_PRESETS = ['#3370FF', '#14C9C9', '#FF7D00', '#F53F3F', '#7816FF', '#00B42A'];
@@ -162,6 +162,10 @@ export function buildDefaultConfig(tableId: string, categories: ICategory[]): Pl
     groupCandidates.find(field => /SKU|sku|编码|商品|货号|款号/.test(field.fieldName)) ??
     groupCandidates[0];
 
+  // 分布统计默认看毛利额占比，没有毛利行就退到第一个非基准行
+  const grossRow = rows.find(row => /毛利|利润/.test(row.label || nameOfField(row.fieldId)));
+  const distRow = grossRow ?? rows[1] ?? rows[0];
+
   // 展示列默认挑店铺、类目这类描述字段，排除行维度本身和数值字段
   const displayFieldIds = groupCandidates
     .filter(field => field.fieldId !== groupField?.fieldId && !isNumericField(field))
@@ -183,6 +187,12 @@ export function buildDefaultConfig(tableId: string, categories: ICategory[]): Pl
     displayFieldIds,
     rollup: 'SUM',
     rows,
+    filterFieldIds: [],
+    distribution: {
+      enabled: rows.length > 1,
+      rowId: distRow?.id ?? '',
+      bounds: [0, 5, 10, 20],
+    },
     baseRowId: baseRow?.id ?? '',
     decimals: 0,
     ratioDecimals: 1,
@@ -190,6 +200,10 @@ export function buildDefaultConfig(tableId: string, categories: ICategory[]): Pl
     showBar: true,
     showTotal: true,
     sortByRatio: true,
+    sortRowId: '',
+    sortOrder: 'desc',
+    ratioBar: { enabled: true, colored: true, bounds: DEFAULT_RATIO_BOUNDS },
+    columnWidths: {},
     negativeRed: true,
     accent: ACCENT_PRESETS[0],
   };
@@ -234,6 +248,10 @@ export function parseCustomConfig(custom: Record<string, unknown> | undefined): 
       : [],
     rollup: normalizeRollup(raw.rollup),
     rows,
+    filterFieldIds: Array.isArray(raw.filterFieldIds)
+      ? raw.filterFieldIds.filter((fieldId): fieldId is string => typeof fieldId === 'string')
+      : [],
+    distribution: parseDistribution(raw.distribution),
     baseRowId: typeof raw.baseRowId === 'string' ? raw.baseRowId : rows[0].id,
     decimals: clampInt(raw.decimals, 0, 4, 0),
     ratioDecimals: clampInt(raw.ratioDecimals, 0, 4, 1),
@@ -241,6 +259,10 @@ export function parseCustomConfig(custom: Record<string, unknown> | undefined): 
     showBar: raw.showBar !== false,
     showTotal: raw.showTotal === true,
     sortByRatio: raw.sortByRatio === true,
+    sortRowId: typeof raw.sortRowId === 'string' ? raw.sortRowId : '',
+    sortOrder: raw.sortOrder === 'asc' ? 'asc' : 'desc',
+    ratioBar: parseRatioBar(raw.ratioBar),
+    columnWidths: parseColumnWidths(raw.columnWidths),
     negativeRed: raw.negativeRed !== false,
     accent:
       typeof raw.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.accent)
@@ -251,6 +273,51 @@ export function parseCustomConfig(custom: Record<string, unknown> | undefined): 
 
 function normalizeRollup(value: unknown): RollupKey {
   return value === 'AVERAGE' || value === 'MAX' || value === 'MIN' ? value : 'SUM';
+}
+
+const DEFAULT_BOUNDS = [0, 5, 10, 20];
+/** 进度条分色默认按 0/10/20/30 切四段，负值单独一段 */
+const DEFAULT_RATIO_BOUNDS = [0, 10, 20, 30];
+
+/** 老配置没有这个字段，默认给一份能直接出数的分布设置 */
+function parseDistribution(value: unknown): DistributionConfig {
+  const raw = (value ?? {}) as Partial<DistributionConfig>;
+  const bounds = Array.isArray(raw.bounds)
+    ? raw.bounds
+        .filter((item): item is number => typeof item === 'number' && Number.isFinite(item))
+        .sort((a, b) => a - b)
+    : DEFAULT_BOUNDS;
+  return {
+    enabled: raw.enabled !== false,
+    rowId: typeof raw.rowId === 'string' ? raw.rowId : '',
+    bounds: bounds.length ? bounds : DEFAULT_BOUNDS,
+  };
+}
+
+function parseRatioBar(value: unknown): RatioBarConfig {
+  const raw = (value ?? {}) as Partial<RatioBarConfig>;
+  const bounds = Array.isArray(raw.bounds)
+    ? raw.bounds
+        .filter((item): item is number => typeof item === 'number' && Number.isFinite(item))
+        .sort((a, b) => a - b)
+    : DEFAULT_RATIO_BOUNDS;
+  return {
+    enabled: raw.enabled !== false,
+    colored: raw.colored !== false,
+    bounds: bounds.length ? bounds : DEFAULT_RATIO_BOUNDS,
+  };
+}
+
+/** 列宽：只收有限正数，脏数据直接丢掉，坏一个键不该把整表打回自动宽度 */
+function parseColumnWidths(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object') return {};
+  const out: Record<string, number> = {};
+  Object.entries(value as Record<string, unknown>).forEach(([key, width]) => {
+    const num = typeof width === 'number' ? width : Number(width);
+    if (!key || !Number.isFinite(num) || num < 24) return;
+    out[key] = Math.round(num);
+  });
+  return out;
 }
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {

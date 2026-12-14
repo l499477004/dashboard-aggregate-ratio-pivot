@@ -6,3 +6,9 @@ dist
 
 *.tar.gz
 *.zip
+
+# mkcert 根证书，只用于内网调试，不要提交
+rootCA.pem
+
+# 本地开发证书（含私钥），绝不能进仓库
+.local-https/

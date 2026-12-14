@@ -4,11 +4,24 @@ import type { ICategory, IData, IDataRange } from '@lark-base-open/js-sdk';
 import { resolveHost } from './lib/host';
 import { LIGHT_THEME, mockControls } from './lib/mock';
 import { buildDefaultConfig } from './lib/config';
-import { computePivot, computeTable } from './lib/table';
-import type { HostApi, HostTheme, PluginConfig, PluginState, TableMeta } from './lib/types';
+import { EMPTY_FILTER, aggregateLocal, filterRecords, isFilterableField, pickDateField, pickFilterFields } from './lib/local';
+import { computeDistribution, computePivot, computeTable } from './lib/table';
+import type {
+  FilterState,
+  HostApi,
+  HostTheme,
+  LocalField,
+  LocalTable,
+  PluginConfig,
+  PluginState,
+  SortOrder,
+  SortState,
+  TableMeta,
+} from './lib/types';
 import { MetricTable } from './components/MetricTable';
 import { PivotTable } from './components/PivotTable';
 import { ConfigPanel } from './components/ConfigPanel';
+import { FilterBar } from './components/FilterBar';
 import { DevBar } from './components/DevBar';
 import './styles.css';
 
@@ -20,10 +33,21 @@ export default function App() {
   const [tables, setTables] = useState<TableMeta[]>([]);
   const [categories, setCategories] = useState<ICategory[]>([]);
   const [ranges, setRanges] = useState<IDataRange[]>([]);
-  const [data, setData] = useState<IData>([]);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+
+  /* 自己读回来的原始记录，筛选和汇总都在本地做 */
+  const [localTable, setLocalTable] = useState<LocalTable | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [reloadSeq, setReloadSeq] = useState(0);
+  /* 读记录失败时的兜底：退回宿主汇总（不支持筛选） */
+  const [fallback, setFallback] = useState<IData>([]);
+  /* 筛选是组件上的交互，只在当前会话有效，不写进配置 */
+  const [filterState, setFilterState] = useState<FilterState>(EMPTY_FILTER);
+  /* 点表头排序时的临时覆盖：undefined 表示用配置里的默认排序 */
+  const [sortOverride, setSortOverride] = useState<SortState | null | undefined>(undefined);
 
   const isConfigState = state === 'Create' || state === 'Config';
 
@@ -95,42 +119,62 @@ export default function App() {
     };
   }, [api, state]);
 
-  /* 配置态：跟随配置变化实时预览；切片器变化也要同步刷新 */
+  /**
+   * 读记录。只在换表、换视图、手动刷新时重跑 —— 改筛选条件不需要重新拉数据，
+   * 直接在内存里过滤，切筛选是瞬时的。
+   */
   useEffect(() => {
-    if (!api || !config || !isConfigState) return;
+    if (!api || !config) return;
     let alive = true;
-    api.getPreviewData(config).then(next => {
-      if (alive) setData(next);
-    });
-    const off = api.onDataChange(next => setData(next));
-    return () => {
-      alive = false;
-      off();
-    };
-  }, [api, config, isConfigState]);
 
-  /* 展示态：数据由宿主算好后推过来，首帧画完要告诉宿主已渲染 */
-  useEffect(() => {
-    if (!api || isConfigState) return;
-    let alive = true;
-    api.getData().then(next => {
-      if (!alive) return;
-      setData(next);
-      api.setRendered();
-    });
-    const off = api.onDataChange(next => setData(next));
+    setLoading(true);
+    setLoadError('');
+    api
+      .loadLocalTable(config.tableId, config.viewId)
+      .then(table => {
+        if (alive) setLocalTable(table);
+      })
+      .catch(error => {
+        if (!alive) return;
+        setLocalTable(null);
+        setLoadError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+
     return () => {
       alive = false;
-      off();
     };
-  }, [api, isConfigState]);
+  }, [api, config?.tableId, config?.viewId, reloadSeq]);
+
+  /* 读记录失败时退回宿主汇总，至少还能出数 */
+  useEffect(() => {
+    if (!loadError || !api || isConfigState) return;
+    let alive = true;
+    api
+      .getData()
+      .then(next => {
+        if (alive) setFallback(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [loadError, api, isConfigState]);
+
+  /* 展示态：首帧画完要告诉宿主已渲染 */
+  useEffect(() => {
+    if (!api || isConfigState || !ready) return;
+    if (!localTable && !loadError) return;
+    api.setRendered();
+  }, [api, isConfigState, ready, localTable, loadError]);
 
   /* 全屏时容器有底色，去掉才能和仪表盘背景融合 */
   useEffect(() => {
     if (state !== 'FullScreen' || !api) return;
     const nodes = [document.documentElement, document.body];
     nodes.forEach(node => node.classList.add('fullscreen-transparent'));
-    api.setRendered();
     return () => nodes.forEach(node => node.classList.remove('fullscreen-transparent'));
   }, [api, state]);
 
@@ -139,6 +183,19 @@ export default function App() {
     if (!api?.isMock) return;
     return mockControls.subscribe(() => setState(mockControls.state));
   }, [api]);
+
+  /* 宿主保存配置后要立刻用新配置重算，否则展示态的卡片会停在旧设置上 */
+  useEffect(() => {
+    if (!api) return;
+    return api.onConfigChange(next => {
+      if (next) setConfig(next);
+    });
+  }, [api]);
+
+  /* 换表时旧筛选的字段已经不在了，清空避免筛出空表 */
+  useEffect(() => {
+    setFilterState(EMPTY_FILTER);
+  }, [config?.tableId]);
 
   const patchConfig = useCallback((patch: Partial<PluginConfig>) => {
     setConfig(prev => (prev ? { ...prev, ...patch } : prev));
@@ -163,7 +220,9 @@ export default function App() {
           unit: prev.unit,
           showBar: prev.showBar,
           showTotal: prev.showTotal,
+          // 排序方向是使用习惯，换表后保留；排序指标是行 id，新表的行 id 全变了，重置
           sortByRatio: prev.sortByRatio,
+          sortOrder: prev.sortOrder,
           negativeRed: prev.negativeRed,
           accent: prev.accent,
         };
@@ -189,17 +248,149 @@ export default function App() {
     [categories],
   );
 
+  /* 筛选后还剩多少条，筛选栏要显示 */
+  const filteredCount = useMemo(
+    () => (localTable ? filterRecords(localTable, filterState).length : 0),
+    [localTable, filterState],
+  );
+
+  /* 筛选维度：配置了就用配置的顺序，没配置就自动推断 */
+  const filterFields = useMemo<LocalField[]>(() => {
+    if (!localTable || !config) return [];
+    const picked = config.filterFieldIds;
+    if (picked.length) {
+      return picked
+        .map(fieldId => localTable.fields.find(field => field.fieldId === fieldId))
+        .filter((field): field is LocalField => Boolean(field) && isFilterableField(field as LocalField));
+    }
+    return pickFilterFields(localTable, config.groupFieldId);
+  }, [localTable, config]);
+
+  const dateField = useMemo(() => (localTable ? pickDateField(localTable) : undefined), [localTable]);
+
+  /* 字段被移出筛选维度后，它上面挂的筛选值不该继续生效 */
+  const filterKey = config?.filterFieldIds.join(',') ?? '';
+  useEffect(() => {
+    if (!config || !config.filterFieldIds.length) return;
+    const allowed = new Set(config.filterFieldIds);
+    setFilterState(prev => {
+      const kept = prev.filters.filter(filter => allowed.has(filter.fieldId));
+      return kept.length === prev.filters.length ? prev : { ...prev, filters: kept };
+    });
+  }, [filterKey]);
+
+  const data = useMemo<IData>(() => {
+    if (loadError) return fallback;
+    if (!config || !localTable) return [];
+    try {
+      return aggregateLocal(config, localTable, filterState);
+    } catch {
+      return [];
+    }
+  }, [config, localTable, filterState, loadError, fallback]);
+
   const tableResult = useMemo(
     () => (config && config.layout === 'vertical' ? computeTable(config, data, fieldNameOf) : null),
     [config, data, fieldNameOf],
   );
 
+  /* 排序：配置给默认值，点表头时临时覆盖 */
+  const sort = useMemo<SortState | null>(() => {
+    if (sortOverride !== undefined) return sortOverride;
+    if (!config?.sortByRatio) return null;
+    return { rowId: config.sortRowId, order: config.sortOrder };
+  }, [sortOverride, config?.sortByRatio, config?.sortRowId, config?.sortOrder]);
+
+  /* 配置里的排序改了、或者换了表，就丢掉临时覆盖 */
+  useEffect(() => {
+    setSortOverride(undefined);
+  }, [config?.tableId, config?.sortByRatio, config?.sortRowId, config?.sortOrder]);
+
   const pivotResult = useMemo(
-    () => (config && config.layout === 'horizontal' ? computePivot(config, data, fieldNameOf) : null),
-    [config, data, fieldNameOf],
+    () => (config && config.layout === 'horizontal' ? computePivot(config, data, fieldNameOf, sort) : null),
+    [config, data, fieldNameOf, sort],
+  );
+
+  const handleSort = useCallback(
+    (metricIndex: number, order: SortOrder) => {
+      if (!config) return;
+      setSortOverride({ rowId: config.rows[metricIndex]?.id ?? '', order });
+    },
+    [config],
+  );
+
+  /* 拖完列宽才写回配置，拖动过程中组件内部只改 DOM */
+  const handleWidthsChange = useCallback(
+    (columnWidths: Record<string, number>) => {
+      patchConfig({ columnWidths });
+    },
+    [patchConfig],
   );
 
   const accent = config?.accent ?? '#3370FF';
+
+  /* 主题色带透明度后给选中态、聚焦环用；CSS 里没法从 hex 算 rgba，只能在这里算 */
+  const accentTint = useMemo(() => {
+    const hex = accent.replace('#', '');
+    if (!/^[0-9a-fA-F]{6}$/.test(hex)) return { weak: 'rgba(51,112,255,0.1)', line: 'rgba(51,112,255,0.3)' };
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    return { weak: `rgba(${r}, ${g}, ${b}, 0.1)`, line: `rgba(${r}, ${g}, ${b}, 0.32)` };
+  }, [accent]);
+
+  /**
+   * 表头、冻结列、合计行必须是实色 —— 半透明底会让滚过去的行透上来，
+   * 看起来就是「数据盖住表头」。宿主给的 chartBgColor 可能是 rgba，
+   * 这里统一合成到一个实色底上。
+   */
+  const bgSolid = useMemo(() => {
+    const fallback = theme.dark ? '#1c1f23' : '#ffffff';
+    const raw = (theme.bgColor || '').trim();
+    if (!raw) return fallback;
+
+    const hex6 = raw.match(/^#([0-9a-f]{6})$/i);
+    if (hex6) return raw;
+
+    const hex3 = raw.match(/^#([0-9a-f]{3})$/i);
+    if (hex3) {
+      const [r, g, b] = hex3[1].split('').map(ch => parseInt(ch + ch, 16));
+      return `rgb(${r}, ${g}, ${b})`;
+    }
+
+    const rgbMatch = raw.match(/rgba?\(([^)]+)\)/i);
+    if (rgbMatch) {
+      const parts = rgbMatch[1].split(/[,/\s]+/).filter(Boolean).map(Number);
+      const [r, g, b] = parts;
+      const alpha = parts.length > 3 ? parts[3] : 1;
+      if (![r, g, b].every(Number.isFinite)) return fallback;
+      if (alpha >= 1) return `rgb(${r}, ${g}, ${b})`;
+
+      // 半透明就按 alpha 合成到兜底色上，得到等价的不透明色
+      const baseHex = fallback.replace('#', '');
+      const br = parseInt(baseHex.slice(0, 2), 16);
+      const bg = parseInt(baseHex.slice(2, 4), 16);
+      const bb = parseInt(baseHex.slice(4, 6), 16);
+      const mix = (front: number, back: number) => Math.round(front * alpha + back * (1 - alpha));
+      return `rgb(${mix(r, br)}, ${mix(g, bg)}, ${mix(b, bb)})`;
+    }
+
+    return fallback;
+  }, [theme.bgColor, theme.dark]);
+
+  /* 表格下方的区间分布：只在横向布局下有意义 */
+  const distribution = useMemo(() => {
+    if (!config || !pivotResult || config.layout !== 'horizontal') return null;
+    if (!config.distribution.enabled) return null;
+    const found = config.rows.findIndex(row => row.id === config.distribution.rowId);
+    const metricIndex = found >= 0 ? found : 0;
+    const label = pivotResult.metrics[metricIndex]?.label;
+    if (!label) return null;
+    return {
+      label,
+      buckets: computeDistribution(pivotResult.rows, metricIndex, config.distribution.bounds),
+    };
+  }, [config, pivotResult]);
 
   if (!api) {
     return (
@@ -211,29 +402,58 @@ export default function App() {
     );
   }
 
+  const pending = !ready || (loading && !localTable);
+
   return (
     <div
       className={`app ${theme.dark ? 'theme-dark' : 'theme-light'} ${isConfigState ? 'app-config' : ''}`}
       style={
         {
           '--accent': accent,
+          '--accent-weak': accentTint.weak,
+          '--accent-line': accentTint.line,
           '--text': theme.textColor,
           '--sub': theme.subTextColor,
           '--bg': theme.bgColor,
+          '--bg-solid': bgSolid,
         } as CSSProperties
       }
     >
       <main className="stage">
-        {!ready ? (
+        {!pending && config && localTable && (
+          <FilterBar
+            table={localTable}
+            state={filterState}
+            fields={filterFields}
+            dateField={dateField}
+            total={localTable.records.length}
+            filtered={filteredCount}
+            loading={loading}
+            error={loadError}
+            onChange={setFilterState}
+            onReload={() => setReloadSeq(n => n + 1)}
+          />
+        )}
+
+        {pending ? (
           <div className="placeholder">正在读取数据…</div>
         ) : !config ? (
           <div className="placeholder">还没有配置数据源，请在右侧完成设置。</div>
+        ) : loadError && !fallback.length ? (
+          <div className="placeholder">
+            读取数据表失败：{loadError}
+            <br />
+            请确认插件对该数据表有阅读权限。
+          </div>
         ) : config.layout === 'horizontal' && pivotResult ? (
           <PivotTable
             config={config}
             result={pivotResult}
             groupLabel={fieldNameOf(config.groupFieldId) || '行'}
             displayLabels={config.displayFieldIds.map(fieldNameOf)}
+            distribution={distribution}
+            onSort={handleSort}
+            onWidthsChange={handleWidthsChange}
           />
         ) : tableResult ? (
           <MetricTable config={config} result={tableResult} />

@@ -26,7 +26,7 @@ export function MetricTable({ config, result }: Props) {
           {title}
         </h2>
         <span className="rt-base">
-          基准 <b>{result.baseLabel}</b>
+          占比基准 <b>{result.baseLabel}</b>
         </span>
       </header>
 
