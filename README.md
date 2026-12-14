@@ -115,6 +115,36 @@ bitable.base.getTable(tableId).getRecords()   // 分页拉全量，按 viewId �
 
 纵向布局还多一个「计入合计」开关：合计行只累加勾选的行，避免金额和毛利额同时存在时被重复相加。
 
+## 运行环境
+
+飞书部署环境固定 **Node.js 16.19.0 + npm 8.19.3**，提交前必须在这套环境里通过 `npm install` 和 `npm run build`（文档要求）。所以依赖版本全部锁死，不要随手升级：
+
+| 依赖 | 版本 | 原因 |
+| --- | --- | --- |
+| vite | 4.5.14 | Vite 5+ 要求 Node 18/20+ |
+| @vitejs/plugin-react | 4.3.4 | 6.x 要求 Node 20.19+ |
+| typescript | 5.6.3 | TS 7 要求 Node 16.20+，刚好差一点 |
+| i18next / react-i18next | 23.16.8 / 14.1.3 | 27.x / 18.x 要求 Node 22+ |
+| node-releases（override） | 2.0.19 | 新版要求 Node 18+，会在 npm install 时报 EBADENGINE |
+
+仓库根目录有 `.nvmrc`，用 nvm / fnm 的话 `nvm use` 即可切到 16.19.0。本机没装版本管理器时，也可以把便携版 Node 解压到 `.node16/node-v16.19.0-win-x64/`，然后临时改 PATH：
+
+```bash
+export PATH="$PWD/.node16/node-v16.19.0-win-x64:$PATH"
+node -v   # v16.19.0
+npm -v    # 8.19.3
+```
+
+**文档规定的自测**（两条都必须成功）：
+
+```bash
+rm -rf node_modules
+npm install
+npm run build
+```
+
+实测输出：71 个包安装完成，`tsc --noEmit` 和 `vite build` 均通过，产物 `dist/index.html` 引用的是 `./assets/...`。
+
 ## 本地预览
 
 ```bash
@@ -139,7 +169,7 @@ npm run build     # 产物在 dist/
 npm run preview   # 用生产构建起本地服务（http://localhost:4173），确认无误再上传
 ```
 
-`vite.config.ts` 里 `base: '/'`，按**独立域名根目录**部署（`https://chaoqian.rainy.cc.cd/`）。如果改放子目录，把 `base` 改成 `/plugin/` 之类再构建。
+`vite.config.ts` 里 `base: './'` —— 飞书部署的硬性要求，写绝对路径会部署失败。相对路径在独立域名根目录和子路径下都能正确解析，本地开发、自建域名、开发者中心可以共用一份配置。
 
 **Nginx 参考配置**
 
@@ -216,7 +246,10 @@ src/
 │   ├── PivotTable.tsx      横向透视表（多列冻结、两层表头）
 │   ├── MetricTable.tsx     纵向指标表
 │   ├── ConfigPanel.tsx     右侧配置面板（含筛选）
+│   ├── SearchSelect.tsx    带搜索的字段选择器（字段类型图标 + portal 浮层）
 │   └── DevBar.tsx          仅本地预览出现的调试条
+├── locales/                中 / 英 / 日三语文案
+├── i18n.ts                 语言检测与 i18next 初始化
 └── styles.css              主题变量 + 容器查询自适应
 ```
 
@@ -237,6 +270,16 @@ src/
 **配置持久化**：插件设置放在 `IConfig.customConfig` 里随 `saveConfig` 一起存，`dataConditions` 只放宿主能理解的数据条件。读取时逐字段兜底，缺失字段用默认值补齐，不会白屏。
 
 **自适应**：CSS 容器查询，卡片拉大拉小字号跟着变；横向布局行维度 + 展示列冻结、两层表头吸顶，列多时横向滚动。
+
+**国际化**：发布到飞书市场必须支持中 / 日 / 英三种语言。启动时用 `bitable.bridge.getLanguage()` 取宿主语言（1.2 秒超时，取不到就退回 `navigator.language`），再 `initI18n()`，首屏渲染前完成。组件里用 `useTranslation()`，`lib/` 里的格式化函数用 `i18n.ts` 导出的 `t()`。文案在 `src/locales/{zh,en,jp}.json`，键名按 `panel.*` / `pivot.*` 分区。
+
+**字段选择器**：飞书规范要求「字段选择必须能搜索、并用 icon 标记字段类型」，原生 `<select>` 两样都做不到，所以自己写了 `SearchSelect`。浮层用 `createPortal` 挂到 `body` 并 `fixed` 定位 —— 配置面板本身是 `overflow: auto`，绝对定位会被裁掉。portal 脱离了 `.theme-light/.theme-dark` 作用域，打开时要把主题类名和 `--accent` 一起搬过去，否则浮层背景是透明的。
+
+**字段列表来源**：必须走 View 模块（`view.getFieldMetaList()`）而不是 Table 模块，否则返回顺序不稳定，配置面板的下拉会乱跳。
+
+**副本兼容**：读取配置时若 `customConfig` 缺失、或 `dataConditions[0].tableId` 与配置里的表 id 不一致（仪表盘/多维表格被复制过），用 `dataConditions` 里的表 id / 视图 / series / groups 重建配置 —— 这些字段 id 是宿主写的，对新表一定有效；纯展示类设置（标题、小数位、配色、进度条区间）从旧配置搬过来。
+
+**数据变化**：订阅 `dashboard.onDataChange`，收到回调后重新读记录。宿主给的那份 `data` 只当变化信号用（我们的聚合口径和宿主不同），并且按内容去重，避免切片器之类的高频回调把整表反复拉一遍。
 
 ## 对接真实表（T11 SKU日报）
 
